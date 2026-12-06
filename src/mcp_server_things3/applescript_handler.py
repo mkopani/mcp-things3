@@ -1,7 +1,5 @@
 import subprocess
 from typing import List, Dict, Any, Optional
-import json
-import re
 
 class AppleScriptHandler:
     """Handles AppleScript execution for Things3 data retrieval."""
@@ -40,294 +38,97 @@ class AppleScriptHandler:
         
         return text
 
+    # ASCII unit/record separators: never present in normal task text, unlike commas or braces.
+    FIELD_SEP = "\x1f"
+    RECORD_SEP = "\x1e"
+
+    # AppleScript snippet that sets todoFields to the standard fields of todo `t`.
+    TODO_FIELDS_SCRIPT = """
+                set taskNotes to ""
+                if notes of t is not missing value then set taskNotes to notes of t
+                set dueDate to ""
+                if due date of t is not missing value then set dueDate to ((due date of t) as string)
+                set whenDate to ""
+                if activation date of t is not missing value then set whenDate to ((activation date of t) as string)
+                set taskStatus to "incomplete"
+                if status of t is completed then set taskStatus to "completed"
+                if status of t is canceled then set taskStatus to "canceled"
+                set tagText to ""
+                try
+                    set tagText to tag names of t
+                end try
+                set todoFields to {name of t, taskNotes, dueDate, whenDate, tagText, taskStatus}
+    """
+    TODO_KEYS = ["title", "notes", "due_date", "when", "tags", "status"]
+
     @staticmethod
-    def parse_applescript_record(record_str: str) -> Dict[str, Any]:
+    def _run_records(body: str, keys: List[str]) -> List[Dict[str, Any]]:
         """
-        Parse an AppleScript record string into a Python dictionary.
-        More robust than string concatenation for JSON.
+        Run an AppleScript `body` (inside a Things3 tell block) that appends field lists
+        to `resultList`, and parse the delimited output into dicts keyed by `keys`.
         """
-        result = {}
-        
-        # Remove outer braces if present
-        record_str = record_str.strip()
-        if record_str.startswith('{') and record_str.endswith('}'):
-            record_str = record_str[1:-1]
-        
-        # Split by commas but be careful about nested structures
-        parts = []
-        current_part = ""
-        brace_count = 0
-        
-        for char in record_str:
-            if char == '{':
-                brace_count += 1
-            elif char == '}':
-                brace_count -= 1
-            elif char == ',' and brace_count == 0:
-                parts.append(current_part.strip())
-                current_part = ""
-                continue
-            current_part += char
-        
-        if current_part.strip():
-            parts.append(current_part.strip())
-        
-        # Parse each key-value pair
-        for part in parts:
-            if ':' in part:
-                key, value = part.split(':', 1)
-                key = key.strip().strip('"\'')
-                value = value.strip().strip('"\'')
-                result[key] = value
-        
-        return result
+        script = f'''
+        set FS to (ASCII character 31)
+        set RS to (ASCII character 30)
+        set resultList to {{}}
+        tell application "Things3"
+            {body}
+        end tell
+        set rows to {{}}
+        repeat with rec in resultList
+            set AppleScript's text item delimiters to FS
+            set end of rows to (rec as string)
+        end repeat
+        set AppleScript's text item delimiters to RS
+        set output to rows as string
+        set AppleScript's text item delimiters to ""
+        return output
+        '''
+        result = subprocess.run(
+            ['osascript', '-e', script], capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to execute AppleScript: {result.stderr.strip()}")
+        # Strip only osascript's trailing newline so empty trailing fields survive.
+        output = result.stdout.rstrip("\n")
+        if not output:
+            return []
+        return [
+            dict(zip(keys, row.split(AppleScriptHandler.FIELD_SEP)))
+            for row in output.split(AppleScriptHandler.RECORD_SEP)
+        ]
+
+    @staticmethod
+    def _get_list_todos(list_name: str) -> List[Dict[str, Any]]:
+        body = f'''
+            repeat with t in to dos of list "{list_name}"
+                {AppleScriptHandler.TODO_FIELDS_SCRIPT}
+                set end of resultList to todoFields
+            end repeat
+        '''
+        return AppleScriptHandler._run_records(body, AppleScriptHandler.TODO_KEYS)
 
     @staticmethod
     def get_inbox_tasks() -> List[Dict[str, Any]]:
-        """
-        Retrieves tasks from the Inbox using AppleScript with improved data handling.
-        """
-        script = '''
-        tell application "Things3"
-            set inboxTasks to to dos of list "Inbox"
-            set resultList to {}
-            
-            repeat with t in inboxTasks
-                set taskTitle to name of t
-                
-                set taskNotes to ""
-                if notes of t is not missing value then
-                    set taskNotes to notes of t
-                end if
-                
-                set dueDate to ""
-                if due date of t is not missing value then
-                    set dueDate to ((due date of t) as string)
-                end if
-                
-                set whenDate to ""
-                if activation date of t is not missing value then
-                    set whenDate to ((activation date of t) as string)
-                end if
-                
-                set tagText to ""
-                try
-                    set tagList to tag names of t
-                    if tagList is not {} then
-                        set AppleScript's text item delimiters to ","
-                        set tagText to tagList as string
-                        set AppleScript's text item delimiters to ""
-                    end if
-                end try
-                
-                -- Create a record for this task
-                set taskRecord to {title:taskTitle, notes:taskNotes, due_date:dueDate, when_date:whenDate, tags:tagText}
-                set end of resultList to taskRecord
-            end repeat
-            
-            return resultList
-        end tell
-        '''
-
-        try:
-            result = AppleScriptHandler.run_script(script)
-            
-            # If we get an empty result or AppleScript list, return empty list
-            if not result or result == "{}" or result == "":
-                return []
-            
-            # Parse AppleScript record format to extract task data
-            tasks = []
-            
-            # Handle AppleScript list format: {{record1}, {record2}, ...}
-            if result.startswith('{{') and result.endswith('}}'):
-                # Remove outer braces and split by }, {
-                records_str = result[2:-2]  # Remove {{ and }}
-                record_strings = re.split(r'\}, \{', records_str)
-                
-                for record_str in record_strings:
-                    # Clean up the record string
-                    record_str = record_str.strip()
-                    if not record_str.startswith('{'):
-                        record_str = '{' + record_str
-                    if not record_str.endswith('}'):
-                        record_str = record_str + '}'
-                    
-                    # Parse the record
-                    task_data = AppleScriptHandler.parse_applescript_record(record_str)
-                    
-                    # Convert to our expected format
-                    task = {
-                        "title": task_data.get("title", ""),
-                        "notes": task_data.get("notes", ""),
-                        "due_date": task_data.get("due_date", ""),
-                        "when": task_data.get("when_date", ""),
-                        "tags": task_data.get("tags", "")
-                    }
-                    tasks.append(task)
-            
-            return tasks
-            
-        except Exception as e:
-            # Log the error but return empty list rather than crashing
-            print(f"Error retrieving inbox tasks: {e}")
-            return []
+        """Retrieves tasks from the Inbox."""
+        return AppleScriptHandler._get_list_todos("Inbox")
 
     @staticmethod
     def get_todays_tasks() -> List[Dict[str, Any]]:
-        """
-        Retrieves today's tasks from Things3 using AppleScript with improved data handling.
-        """
-        script = '''
-        tell application "Things3"
-            set todayTasks to to dos of list "Today"
-            set resultList to {}
-            
-            repeat with t in todayTasks
-                set taskTitle to name of t
-                
-                set taskNotes to ""
-                if notes of t is not missing value then
-                    set taskNotes to notes of t
-                end if
-                
-                set dueDate to ""
-                if due date of t is not missing value then
-                    set dueDate to ((due date of t) as string)
-                end if
-                
-                set startDate to ""
-                try
-                    if start date of t is not missing value then
-                        set startDate to ((start date of t) as string)
-                    end if
-                on error
-                    set startDate to ""
-                end try
-                
-                set whenDate to ""
-                if activation date of t is not missing value then
-                    set whenDate to ((activation date of t) as string)
-                end if
-                
-                set tagText to ""
-                try
-                    set tagList to tag names of t
-                    if tagList is not {} then
-                        set AppleScript's text item delimiters to ","
-                        set tagText to tagList as string
-                        set AppleScript's text item delimiters to ""
-                    end if
-                end try
-                
-                -- Create a record for this task
-                set taskRecord to {title:taskTitle, notes:taskNotes, due_date:dueDate, start_date:startDate, when_date:whenDate, tags:tagText}
-                set end of resultList to taskRecord
-            end repeat
-            
-            return resultList
-        end tell
-        '''
-
-        try:
-            result = AppleScriptHandler.run_script(script)
-            
-            # If we get an empty result, return empty list
-            if not result or result == "{}" or result == "":
-                return []
-            
-            # Parse AppleScript record format to extract task data
-            tasks = []
-            
-            # Handle AppleScript list format
-            if result.startswith('{{') and result.endswith('}}'):
-                records_str = result[2:-2]
-                record_strings = re.split(r'\}, \{', records_str)
-                
-                for record_str in record_strings:
-                    record_str = record_str.strip()
-                    if not record_str.startswith('{'):
-                        record_str = '{' + record_str
-                    if not record_str.endswith('}'):
-                        record_str = record_str + '}'
-                    
-                    task_data = AppleScriptHandler.parse_applescript_record(record_str)
-                    
-                    task = {
-                        "title": task_data.get("title", ""),
-                        "notes": task_data.get("notes", ""),
-                        "due_date": task_data.get("due_date", ""),
-                        "start_date": task_data.get("start_date", ""),
-                        "when": task_data.get("when_date", ""),
-                        "tags": task_data.get("tags", "")
-                    }
-                    tasks.append(task)
-            
-            return tasks
-            
-        except Exception as e:
-            print(f"Error retrieving today's tasks: {e}")
-            return []
+        """Retrieves tasks from the Today list."""
+        return AppleScriptHandler._get_list_todos("Today")
 
     @staticmethod
     def get_projects() -> List[Dict[str, str]]:
-        """
-        Retrieves all projects from Things3 using AppleScript with improved data handling.
-        """
-        script = '''
-        tell application "Things3"
-            set projectList to projects
-            set resultList to {}
-            
-            repeat with p in projectList
-                set projectTitle to name of p
+        """Retrieves all projects from Things3."""
+        body = '''
+            repeat with p in projects
                 set projectNotes to ""
-                if notes of p is not missing value then
-                    set projectNotes to notes of p
-                end if
-                
-                -- Create a record for this project
-                set projectRecord to {title:projectTitle, notes:projectNotes}
-                set end of resultList to projectRecord
+                if notes of p is not missing value then set projectNotes to notes of p
+                set end of resultList to {name of p, projectNotes}
             end repeat
-            
-            return resultList
-        end tell
         '''
-
-        try:
-            result = AppleScriptHandler.run_script(script)
-            
-            if not result or result == "{}" or result == "":
-                return []
-            
-            projects = []
-            
-            # Handle AppleScript list format
-            if result.startswith('{{') and result.endswith('}}'):
-                records_str = result[2:-2]
-                record_strings = re.split(r'\}, \{', records_str)
-                
-                for record_str in record_strings:
-                    record_str = record_str.strip()
-                    if not record_str.startswith('{'):
-                        record_str = '{' + record_str
-                    if not record_str.endswith('}'):
-                        record_str = record_str + '}'
-                    
-                    project_data = AppleScriptHandler.parse_applescript_record(record_str)
-                    
-                    project = {
-                        "title": project_data.get("title", ""),
-                        "notes": project_data.get("notes", "")
-                    }
-                    projects.append(project)
-            
-            return projects
-            
-        except Exception as e:
-            print(f"Error retrieving projects: {e}")
-            return []
+        return AppleScriptHandler._run_records(body, ["title", "notes"])
 
     @staticmethod
     def validate_things3_access() -> bool:
@@ -403,94 +204,12 @@ class AppleScriptHandler:
 
     @staticmethod
     def search_todos(query: str) -> List[Dict[str, Any]]:
-        """
-        Search for todos by title or content.
-        """
-        script = f'''
-        tell application "Things3"
+        """Search for todos by title or notes."""
+        body = f'''
             set searchQuery to "{AppleScriptHandler.safe_string_for_applescript(query)}"
-            set foundTodos to {{}}
-            set allTodos to to dos
-            
-            repeat with t in allTodos
-                set taskTitle to name of t
-                set taskNotes to ""
-                if notes of t is not missing value then
-                    set taskNotes to notes of t
-                end if
-                
-                -- Check if query matches title or notes
-                if taskTitle contains searchQuery or taskNotes contains searchQuery then
-                    set taskStatus to "incomplete"
-                    if status of t is completed then
-                        set taskStatus to "completed"
-                    end if
-                    
-                    set dueDate to ""
-                    if due date of t is not missing value then
-                        set dueDate to ((due date of t) as string)
-                    end if
-                    
-                    set whenDate to ""
-                    if activation date of t is not missing value then
-                        set whenDate to ((activation date of t) as string)
-                    end if
-                    
-                    set tagText to ""
-                    try
-                        set tagList to tag names of t
-                        if tagList is not {{}} then
-                            set AppleScript's text item delimiters to ","
-                            set tagText to tagList as string
-                            set AppleScript's text item delimiters to ""
-                        end if
-                    end try
-                    
-                    set taskRecord to {{title:taskTitle, notes:taskNotes, status:taskStatus, due_date:dueDate, when_date:whenDate, tags:tagText}}
-                    set end of foundTodos to taskRecord
-                end if
+            repeat with t in (to dos whose name contains searchQuery or notes contains searchQuery)
+                {AppleScriptHandler.TODO_FIELDS_SCRIPT}
+                set end of resultList to todoFields
             end repeat
-            
-            return foundTodos
-        end tell
         '''
-        
-        try:
-            result = AppleScriptHandler.run_script(script)
-            
-            if not result or result == "{{}}" or result == "":
-                return []
-            
-            todos = []
-            
-            # Handle AppleScript list format
-            if result.startswith('{{{{') and result.endswith('}}}}'):
-                records_str = result[4:-4]  # Remove outer {{ and }}
-                record_strings = re.split(r'\}\}, \{\{', records_str)
-                
-                for record_str in record_strings:
-                    record_str = record_str.strip()
-                    if not record_str.startswith('{{'):
-                        record_str = '{{' + record_str
-                    if not record_str.endswith('}}'):
-                        record_str = record_str + '}}'
-                    
-                    # Remove the outer braces for parsing
-                    inner_record = record_str[2:-2]
-                    task_data = AppleScriptHandler.parse_applescript_record('{' + inner_record + '}')
-                    
-                    todo = {
-                        "title": task_data.get("title", ""),
-                        "notes": task_data.get("notes", ""),
-                        "status": task_data.get("status", "unknown"),
-                        "due_date": task_data.get("due_date", ""),
-                        "when": task_data.get("when_date", ""),
-                        "tags": task_data.get("tags", "")
-                    }
-                    todos.append(todo)
-            
-            return todos
-            
-        except Exception as e:
-            print(f"Error searching todos: {e}")
-            return []
+        return AppleScriptHandler._run_records(body, AppleScriptHandler.TODO_KEYS)
