@@ -225,10 +225,18 @@ async def handle_call_tool(
                 if not projects:
                     return [types.TextContent(type="text", text="No projects found in Things3.")]
 
-                response = ["Projects in Things3:"]
+                # Group by area in Things' order, with projects outside any area last.
+                by_area: dict = {}
                 for project in projects:
-                    title = (project.get("title", "Untitled Project")).strip()
-                    response.append(f"\n• {title}")
+                    area = project.get("area", "").strip()
+                    by_area.setdefault(area, []).append(project.get("title", "").strip() or "Untitled Project")
+                if "" in by_area:
+                    by_area["No area"] = by_area.pop("")
+
+                response = ["Projects in Things3:"]
+                for area, titles in by_area.items():
+                    response.append(f"\n{area}:")
+                    response.extend(f"• {title}" for title in titles)
 
                 return [types.TextContent(type="text", text="\n".join(response))]
             except Exception as e:

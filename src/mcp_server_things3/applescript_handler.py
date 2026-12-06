@@ -137,10 +137,14 @@ class AppleScriptHandler:
             repeat with p in projects
                 set projectNotes to ""
                 if notes of p is not missing value then set projectNotes to notes of p
-                set end of resultList to {name of p, projectNotes}
+                set areaName to ""
+                try
+                    if area of p is not missing value then set areaName to name of area of p
+                end try
+                set end of resultList to {name of p, projectNotes, areaName}
             end repeat
         '''
-        return AppleScriptHandler._run_records(body, ["title", "notes"])
+        return AppleScriptHandler._run_records(body, ["title", "notes", "area"])
 
     @staticmethod
     def validate_things3_access() -> bool:
