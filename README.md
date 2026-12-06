@@ -1,129 +1,120 @@
-[![MseeP.ai Security Assessment Badge](https://mseep.net/pr/drjforrest-mcp-things3-badge.png)](https://mseep.ai/app/drjforrest-mcp-things3)
+# Things 3 MCP Server
 
-# MCP Server for Things3
+Read, search, analyze and bulk-create tasks in [Things 3](https://culturedcode.com/things/) from Claude or any other MCP client on macOS.
 
-A robust MCP (Model Context Protocol) server providing comprehensive integration with Things3, allowing you to create, manage, and search tasks and projects through the MCP protocol. Features improved error handling, secure URL encoding, and enhanced AppleScript integration.
+> **This is a fork of [drjforrest/mcp-things3](https://github.com/drjforrest/mcp-things3).** The original no longer installs or runs with current dependencies, and its list tools always return empty results. This fork fixes both and adds Logbook, list and project views, bulk creation, and much faster reads. See [What this fork changes](#what-this-fork-changes).
 
 ## Features
 
-- ✅ **Create Projects**: Create new projects in Things3 with full metadata support
-- ✅ **Create Todos**: Create new to-dos with detailed properties including checklists, tags, and dates
-- ✅ **View Tasks**: List any built-in list (including the Logbook) or project, with project, area, dates and tags
-- ✅ **Bulk Create**: Create a project with headings and to-dos, or file many to-dos, in one call
-- ✅ **Complete Tasks**: Mark todos as completed by searching for their title
-- ✅ **Search Functionality**: Search through all todos by title or content
-- ✅ **Robust Error Handling**: Comprehensive validation and error recovery
-- ✅ **Secure URL Encoding**: Proper handling of special characters and unicode
-- ✅ **AppleScript Integration**: Safe, non-JSON string concatenation approach
+- **View any list**: Inbox, Today, Upcoming, Anytime, Someday and Logbook, with each to-do's project, area, due date, scheduled date, completion date and tags
+- **Review what you finished**: read the Logbook for the last N days
+- **Browse projects**: all open projects grouped by area, or the open to-dos in one project
+- **Search**: match titles and notes across open, completed and canceled to-dos
+- **Create**: single to-dos and projects with notes, dates, tags, checklists, and a target project or heading
+- **Bulk create**: a whole project with headings and to-dos, or many to-dos across existing lists, in one call. Project and area names are checked first, and every new item is confirmed afterwards
+- **Complete**: mark a to-do done by its title
+
+## Requirements
+
+- macOS with Things 3 installed and running
+- Python 3.10 or later
+- [uv](https://docs.astral.sh/uv/) (recommended) or pip
 
 ## Installation
 
-### Prerequisites
-- macOS with Things3 installed
-- Python 3.8+ 
-- Things3 running (for real-time operations)
+1. Clone this fork and install its dependencies:
 
-### Install the Server
-
-1. Clone this repository:
    ```bash
-   git clone <repository-url>
+   git clone https://github.com/mkopani/mcp-things3.git
    cd mcp-things3
+   uv sync
    ```
 
-2. Install using pip:
+   This creates the server command at `.venv/bin/mcp-server-things3`. Use its absolute path in the steps below, because MCP clients don't run from your shell and won't find it on your `PATH`. Print it with:
+
    ```bash
-   pip install -e .
+   echo "$PWD/.venv/bin/mcp-server-things3"
    ```
 
-3. The server will be available as `mcp-server-things3`
+   Without uv: `python3 -m venv .venv && .venv/bin/pip install -e .`
 
-## Tools Available
+2. Register the server with your client.
 
-### View Operations
+   **Claude Code** (CLI, desktop app and IDE extensions), available in every project:
 
-#### `view-inbox`
-View all todos in the Things3 inbox.
-- **Parameters**: None
-- **Returns**: List of inbox todos with due dates and scheduling info
+   ```bash
+   claude mcp add -s user things3 -- "$PWD/.venv/bin/mcp-server-things3"
+   ```
 
-#### `view-projects`
-View all open projects in Things3, grouped by area.
-- **Parameters**: None
-- **Returns**: Project titles under their area headings
+   **Claude Desktop**: add this to `~/Library/Application Support/Claude/claude_desktop_config.json`, using your own absolute path:
 
-#### `view-list`
-View the to-dos in a built-in list.
-- **Required**: `list` - one of `Inbox`, `Today`, `Upcoming`, `Anytime`, `Someday`, `Logbook`
-- **Optional**:
-  - `days` (integer) - Logbook only: items completed in the last N days (default 7)
-  - `limit` (integer) - at most this many items (newest first for the Logbook)
-- **Returns**: To-dos with project, area, due/scheduled/completion dates and tags
+   ```json
+   {
+     "mcpServers": {
+       "things3": {
+         "command": "/Users/you/mcp-things3/.venv/bin/mcp-server-things3",
+         "args": []
+       }
+     }
+   }
+   ```
 
-#### `view-project`
-View the open to-dos in a project.
-- **Required**: `project` (string) - exact project name
+3. Restart the client so it starts the server.
 
-#### `view-todos`
-View all todos in today's list.
-- **Parameters**: None
-- **Returns**: List of today's todos with metadata
+4. In Things, make sure **Settings → General → Enable Things URLs** is on. The create tools need it.
 
-### Creation Operations
+5. The first time a tool runs, macOS asks whether your client may control Things 3. Click **OK**. If you declined by mistake, turn it back on under **System Settings → Privacy & Security → Automation**.
 
-#### `create-things3-project`
-Creates a new project in Things3.
-- **Required**: `title` (string)
-- **Optional**: 
-  - `notes` (string)
-  - `area` (string) 
-  - `when` (string) - Date/time to start
-  - `deadline` (string) - Due date
-  - `tags` (array of strings)
+Check that it works by asking Claude "show my Things inbox".
 
-**Example**:
-```json
-{
-  "title": "Website Redesign",
-  "notes": "Complete overhaul of company website",
-  "area": "Work",
-  "deadline": "2024-03-15",
-  "tags": ["urgent", "web-dev"]
-}
+### Updating
+
+```bash
+cd mcp-things3
+git pull
+uv sync
 ```
 
-#### `create-things3-todo`
-Creates a new to-do in Things3.
-- **Required**: `title` (string)
-- **Optional**:
-  - `notes` (string)
-  - `when` (string) - Date/time to start  
-  - `deadline` (string) - Due date
-  - `checklist` (array of strings)
-  - `tags` (array of strings)
-  - `list` (string) - Project or area to assign to
-  - `heading` (string) - Group under this heading
+Then restart your client.
 
-**Example**:
-```json
-{
-  "title": "Review design mockups",
-  "notes": "Check the new homepage designs",
-  "list": "Website Redesign", 
-  "deadline": "2024-02-20",
-  "tags": ["review"],
-  "checklist": ["Check mobile responsiveness", "Verify brand guidelines", "Test accessibility"]
-}
-```
+## Example prompts
 
-#### `create-things3-bulk`
-Create many items in one call using Things' JSON command (at most 250 items).
-- **Optional** (at least one):
-  - `project` (object) - a new project: `title`, `notes`, `area`, `when`, `deadline`, `tags`, and `todos`; each to-do may name a `heading`, and headings are created in order of first use
-  - `todos` (array) - to-dos for existing lists; each may set `list` (project or area name) and `heading`
-- Project and area names are checked before anything is created, and each new item is confirmed afterwards.
+- "What's on my Today list, and which projects are those in?"
+- "What did I complete this week? Group it by area."
+- "Show my projects by area."
+- "What's left in my Trip to Lisbon project?"
+- "Find everything I've done about the car, including completed tasks."
+- "Create a project called Move apartments in Home, with headings Before, Moving day and After, and these tasks under them: …"
+- "Add these five tasks to my Errands project."
 
-**Example**:
+## Tools
+
+### Reading
+
+| Tool | What it returns | Parameters |
+|---|---|---|
+| `view-list` | To-dos in a built-in list | `list` (required): `Inbox`, `Today`, `Upcoming`, `Anytime`, `Someday` or `Logbook`. `days`: Logbook only, items completed in the last N days (default 7). `limit`: at most this many items, newest first for the Logbook |
+| `view-project` | Open to-dos in one project | `project` (required): exact project name. An unknown name returns the list of open projects |
+| `view-projects` | All open projects, grouped by area | none |
+| `view-inbox` | Inbox to-dos (shortcut for `view-list` with `Inbox`) | none |
+| `view-todos` | Today to-dos (shortcut for `view-list` with `Today`) | none |
+| `search-things3-todos` | To-dos whose title or notes contain the text, open ones first, then completed and canceled ones, newest first | `query` (required). `include_completed`: also search the Logbook (default true). `completed_limit`: at most this many completed matches (default 50) |
+
+Every to-do shows only the fields that are set: project, area, due date, scheduled ("When") date, completion or cancellation date, and tags. Completed projects in the Logbook are marked `[project]`.
+
+### Creating and completing
+
+| Tool | What it does | Parameters |
+|---|---|---|
+| `create-things3-bulk` | Creates many items in one call (at most 250) | `project`: a new project with `title`, `notes`, `area`, `when`, `deadline`, `tags` and `todos`. `todos`: to-dos for existing lists, each with an optional `list` (project or area name) and `heading`. Give either or both |
+| `create-things3-todo` | Creates one to-do | `title` (required), `notes`, `when`, `deadline`, `checklist`, `tags`, `list`, `heading` |
+| `create-things3-project` | Creates one empty project | `title` (required), `notes`, `area`, `when`, `deadline`, `tags` |
+| `complete-things3-todo` | Marks the first open to-do whose title contains the text as complete, checking Today, then the Inbox, then everything else | `title` (required) |
+
+Each to-do in a bulk call takes `title` (required), `notes`, `when` (`today`, `tomorrow`, `evening`, `anytime`, `someday` or `YYYY-MM-DD`), `deadline` (`YYYY-MM-DD`), `tags`, `checklist` and `heading`. Within a new project, headings are created in the order they're first used.
+
+Bulk example:
+
 ```json
 {
   "project": {
@@ -139,148 +130,61 @@ Create many items in one call using Things' JSON command (at most 250 items).
 }
 ```
 
-### Management Operations
+## Limitations
 
-#### `complete-things3-todo`
-Mark a todo as completed by searching for its title.
-- **Required**: `title` (string) - Title or partial title to search for
-- **Returns**: Success/failure message
+- **Headings and checklists can be created but not read.** Things' AppleScript interface doesn't expose them, so listings don't show which heading a to-do is under or its checklist items.
+- **No editing.** Apart from marking complete, existing to-dos can't be rescheduled, moved or retagged.
+- **Tags must already exist.** Things ignores tags that don't exist yet instead of creating them.
+- **`complete-things3-todo` matches on part of a title.** A short query can complete the wrong to-do, so use a distinctive part of the title.
+- **Only `create-things3-bulk` checks names.** The single-item create tools send a misspelled project or area straight to Things, which files the item in the Inbox.
+- **Long Logbook ranges are slow.** About a week of history (~50 items) takes around 5 seconds. Reading Things' database directly would be faster, but macOS only allows that with Full Disk Access, which this server doesn't ask for.
 
-**Example**:
-```json
-{
-  "title": "Review design"
-}
-```
+## How it works
 
-#### `search-things3-todos`
-Search for todos by title or notes, including completed and canceled ones.
-- **Required**: `query` (string) - Search term
-- **Optional**:
-  - `include_completed` (boolean) - also search the Logbook (default true)
-  - `completed_limit` (integer) - at most this many completed matches, newest first (default 50)
-- **Returns**: List of matching todos with status and metadata
+- **Reading** uses AppleScript. Each read fetches every to-do's properties in a single call and uses the JSON copy of each to-do that Things includes in them. That's far faster than asking for each field separately: a 139-item list takes about 1.5 seconds instead of over two minutes.
+- That JSON field is undocumented (Things names it `_private_experimental_ json`). If a Things update removes it, the server automatically falls back to reading one property at a time, which gives the same results more slowly.
+- **Creating** uses the Things URL scheme: `things:///add` and `things:///add-project` for single items, and `things:///json` for bulk. The URL scheme gives no reply, so the bulk tool confirms each new item by reading it back.
 
-**Example**:
-```json
-{
-  "query": "website"
-}
-```
+Code layout:
 
-## Integration with Claude
-
-This MCP server is designed to work seamlessly with Claude AI. Once configured, you can use natural language to manage your Things3 tasks:
-
-- "Create a project called 'Q1 Planning' with a deadline of March 31st"
-- "Add a todo to review the budget with a checklist of tasks"
-- "Show me all my tasks for today"
-- "Mark the 'Call client' task as completed"
-- "Search for all todos related to the website project"
-
-## Configuration
-
-### MCP Client Configuration
-
-Add to your MCP client configuration (e.g., Claude Desktop config):
-
-```json
-{
-  "mcpServers": {
-    "things3": {
-      "command": "mcp-server-things3",
-      "args": []
-    }
-  }
-}
-```
-
-### Things3 Setup
-
-1. Ensure Things3 is installed and running
-2. Grant necessary permissions when prompted for AppleScript access
-3. The server will validate Things3 availability before operations
-
-## Architecture
-
-### Components
-
-- **`server.py`**: Main MCP server implementation with tool definitions and handlers
-- **`applescript_handler.py`**: Robust AppleScript integration with safe data parsing
-- **URL Encoding**: Proper x-callback-url parameter encoding for special characters
-- **Error Handling**: Comprehensive validation and graceful error recovery
-
-### Security Features
-
-- **Input Sanitization**: All user inputs are properly escaped for AppleScript
-- **URL Encoding**: Special characters and unicode properly handled in URLs
-- **Validation**: Things3 availability checked before operations
-- **Error Recovery**: Graceful handling of AppleScript and system errors
-
-## Development
-
-### Running Tests
-
-```bash
-python test_things3.py
-```
-
-### Debugging
-
-The server includes comprehensive logging. Set log level for debugging:
-
-```bash
-export PYTHONPATH="."
-python -c "
-import logging
-logging.basicConfig(level=logging.DEBUG)
-from src.mcp_server_things3.server import main
-import asyncio
-asyncio.run(main())
-"
-```
-
-### Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Ensure all tests pass
-5. Submit a pull request
+- `src/mcp_server_things3/server.py`: tool definitions, request handling and output formatting
+- `src/mcp_server_things3/applescript_handler.py`: all AppleScript reads, plus the complete action
 
 ## Troubleshooting
 
-### Common Issues
+- **The tools don't show up in Claude.** Check that the configured command path is absolute and exists, then restart the client. In Claude Code, `claude mcp get things3` shows the server's status.
+- **"Things3 is not available"**: start Things 3 and try again.
+- **"Failed to execute AppleScript" or "Not authorized to send Apple events"**: allow your client to control Things 3 under **System Settings → Privacy & Security → Automation**.
+- **Created items never appear**: turn on **Enable Things URLs** in Things' General settings.
+- **Server logs**: the server logs to stderr. Claude Desktop saves it to `~/Library/Logs/Claude/mcp-server-things3.log`.
 
-**"Things3 is not available"**
-- Ensure Things3 is installed and running
-- Grant AppleScript permissions when prompted
-- Check Things3 is not in a permission-restricted mode
+## Development
 
-**"Failed to execute AppleScript"**
-- Verify macOS security settings allow AppleScript
-- Ensure Things3 has necessary accessibility permissions
-- Try restarting Things3
+```bash
+uv sync
+uv run mcp-server-things3   # runs the server on stdio; stop it with Ctrl-C
+```
 
-**URL encoding issues with special characters**
-- The server now properly handles unicode and special characters
-- If issues persist, check the logs for specific URL construction errors
+There are no automated tests. `test_things3.py` comes from the original repository. It's an interactive menu that sends URLs and AppleScript to Things directly rather than going through this server, and its create options add real items to your Things.
 
-### Performance Notes
+## What this fork changes
 
-- AppleScript operations may have slight delays
-- Large todo lists (1000+ items) may take longer to search
-- Consider using specific searches rather than broad queries for better performance
+Compared with the original repository:
+
+**Fixes**
+- Installs again. It requires Python 3.10 or later, which `mcp` needs, and pins `mcp` to 1.x, because 2.x removed the API this server uses.
+- The server starts. The original command returned without running it.
+- The list, search and project tools return your to-dos instead of always coming back empty.
+- Errors are reported to the client instead of being printed into the protocol stream.
+
+**Additions**
+- `view-list` for every built-in list, including the Logbook with completion dates
+- `view-project` for one project's to-dos
+- `create-things3-bulk`, with name checks and confirmation
+- Search includes completed and canceled to-dos
+- Results show each to-do's project and area, and `view-projects` groups projects by area
+- Much faster reads (see [How it works](#how-it-works))
 
 ## License
 
-MIT License - see LICENSE file for details.
-
-## Changelog
-
-### v0.1.0
-- Initial release with basic CRUD operations
-- Comprehensive error handling and validation
-- Secure URL encoding and AppleScript integration
-- Search and completion functionality
-- Robust data parsing without JSON string concatenation
+The original repository's README says MIT, but neither that repository nor this fork includes a license file.
