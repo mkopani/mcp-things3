@@ -187,4 +187,4 @@ Compared with the original repository:
 
 ## License
 
-The original repository's README says MIT, but neither that repository nor this fork includes a license file.
+MIT. See [LICENSE](LICENSE). The original repository's README states MIT but ships no license file; this fork adds one covering both the original work and the fork's changes.
