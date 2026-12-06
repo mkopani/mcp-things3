@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import subprocess
 import sys
@@ -80,21 +81,101 @@ class XCallbackURLHandler:
         except subprocess.CalledProcessError:
             return False
 
+def display_date(iso: str) -> str:
+    """'2026-12-05T00:00:00' -> '2026-12-05'; keeps the time when it isn't midnight."""
+    date, _, time = iso.partition("T")
+    return date if time in ("", "00:00:00") else f"{date} {time[:5]}"
+
+
+STATUS_ICONS = {"completed": "✅", "canceled": "❌", "open": "⏳"}
+
+
 def format_todo(todo: dict, bullet: str = "•") -> str:
     """Format a todo as one line, listing only the fields that are set."""
     title = todo.get("title", "").strip() or "Untitled Todo"
+    if todo.get("kind") == "project":
+        title += " [project]"
+    finished_label = "Canceled" if todo.get("status") == "canceled" else "Completed"
     details = [
-        f"{label}: {todo[key].strip()}"
-        for key, label in [
-            ("project", "Project"),
-            ("area", "Area"),
-            ("due_date", "Due"),
-            ("when", "When"),
-            ("tags", "Tags"),
+        f"{label}: {display_date(value) if is_date else value}"
+        for key, label, is_date in [
+            ("project", "Project", False),
+            ("area", "Area", False),
+            ("due_date", "Due", True),
+            ("when", "When", True),
+            ("completed", finished_label, True),
+            ("tags", "Tags", False),
         ]
-        if todo.get(key, "").strip()
+        if (value := todo.get(key, "").strip())
     ]
     return f"{bullet} {title}" + (f" ({', '.join(details)})" if details else "")
+
+
+def format_todo_list(header: str, todos: list, empty: str, show_status: bool = False) -> list[types.TextContent]:
+    if not todos:
+        return [types.TextContent(type="text", text=empty)]
+    lines = [header]
+    for todo in todos:
+        bullet = STATUS_ICONS.get(todo.get("status"), "•") if show_status else "•"
+        lines.append(format_todo(todo, bullet=bullet))
+    return [types.TextContent(type="text", text="\n".join(lines))]
+
+
+BUILT_IN_LISTS = ["Inbox", "Today", "Upcoming", "Anytime", "Someday", "Logbook"]
+# Things' JSON command accepts at most 250 items per call.
+MAX_BULK_ITEMS = 250
+
+TODO_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "notes": {"type": "string"},
+        "when": {"type": "string", "description": "today, tomorrow, evening, anytime, someday, or a date (YYYY-MM-DD)"},
+        "deadline": {"type": "string", "description": "YYYY-MM-DD"},
+        "tags": {"type": "array", "items": {"type": "string"}, "description": "Existing tag names; Things ignores unknown tags"},
+        "checklist": {"type": "array", "items": {"type": "string"}},
+        "heading": {"type": "string", "description": "Heading to file the to-do under"},
+    },
+    "required": ["title"],
+}
+
+
+def bulk_todo_item(todo: dict, list_name: str = "") -> dict:
+    """A to-do in the format of Things' JSON command."""
+    attributes = {k: todo[k] for k in ("title", "notes", "when", "deadline", "tags") if todo.get(k)}
+    if todo.get("checklist"):
+        attributes["checklist-items"] = [
+            {"type": "checklist-item", "attributes": {"title": item}} for item in todo["checklist"]
+        ]
+    if list_name:
+        attributes["list"] = list_name
+        if todo.get("heading"):
+            attributes["heading"] = todo["heading"]
+    return {"type": "to-do", "attributes": attributes}
+
+
+def build_bulk_items(project: dict | None, todos: list) -> list:
+    """
+    Turn the bulk tool's arguments into Things JSON items. A project's to-dos go in
+    first-appearance order of their headings, since in Things a to-do belongs to the
+    heading listed before it.
+    """
+    items = []
+    if project:
+        project_todos = project.get("todos", [])
+        ordered = [bulk_todo_item(t) for t in project_todos if not t.get("heading")]
+        for heading in dict.fromkeys(t["heading"] for t in project_todos if t.get("heading")):
+            ordered.append({"type": "heading", "attributes": {"title": heading}})
+            ordered += [bulk_todo_item(t) for t in project_todos if t.get("heading") == heading]
+        attributes = {k: project[k] for k in ("title", "notes", "area", "when", "deadline", "tags") if project.get(k)}
+        attributes["items"] = ordered
+        items.append({"type": "project", "attributes": attributes})
+    items += [bulk_todo_item(t, t.get("list", "")) for t in todos]
+    return items
+
+
+def count_bulk_items(items: list) -> int:
+    return sum(1 + count_bulk_items(i["attributes"].get("items", [])) for i in items)
 
 
 @server.list_tools()
@@ -127,6 +208,74 @@ async def handle_list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {},
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="view-list",
+            description=(
+                "View the to-dos in a built-in Things3 list, with project, area, dates and tags. "
+                "For the Logbook, use `days` to limit to recently completed items."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "list": {"type": "string", "enum": BUILT_IN_LISTS},
+                    "days": {"type": "integer", "minimum": 1, "description": "Logbook only: items completed in the last N days (default 7)"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Return at most this many items, newest first for the Logbook"},
+                },
+                "required": ["list"],
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="view-project",
+            description="View the open to-dos in a Things3 project",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Exact project name"},
+                },
+                "required": ["project"],
+                "additionalProperties": False
+            },
+        ),
+        types.Tool(
+            name="create-things3-bulk",
+            description=(
+                "Create many items in Things3 in one call: optionally a new project with "
+                "to-dos grouped under headings, and/or to-dos filed into existing projects or areas. "
+                "Project and area names are checked before anything is created."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "object",
+                        "description": "A new project to create, with its to-dos",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "notes": {"type": "string"},
+                            "area": {"type": "string", "description": "Existing area name"},
+                            "when": {"type": "string"},
+                            "deadline": {"type": "string"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "todos": {"type": "array", "items": TODO_SCHEMA},
+                        },
+                        "required": ["title"],
+                    },
+                    "todos": {
+                        "type": "array",
+                        "description": "To-dos to add to existing lists",
+                        "items": {
+                            **TODO_SCHEMA,
+                            "properties": {
+                                **TODO_SCHEMA["properties"],
+                                "list": {"type": "string", "description": "Existing project or area name; omit for the Inbox"},
+                            },
+                        },
+                    },
+                },
                 "additionalProperties": False
             },
         ),
@@ -177,11 +326,13 @@ async def handle_list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="search-things3-todos",
-            description="Search for todos in Things3 by title or content",
+            description="Search Things3 to-dos by title or notes, including completed and canceled ones",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search term to look for in todo titles and notes"},
+                    "include_completed": {"type": "boolean", "description": "Also search completed and canceled items (default true)"},
+                    "completed_limit": {"type": "integer", "minimum": 1, "description": "At most this many completed matches, newest first (default 50)"},
                 },
                 "required": ["query"]
             },
@@ -261,6 +412,75 @@ async def handle_call_tool(
             except Exception as e:
                 logger.error(f"Error retrieving todos: {e}")
                 return [types.TextContent(type="text", text=f"Failed to retrieve todos: {str(e)}")]
+
+        if name == "view-list":
+            list_name = (arguments or {}).get("list")
+            if list_name not in BUILT_IN_LISTS:
+                raise ValueError(f"list must be one of: {', '.join(BUILT_IN_LISTS)}")
+            days = arguments.get("days", 7) if list_name == "Logbook" else None
+            todos = AppleScriptHandler.get_list_todos(list_name, days=days, limit=arguments.get("limit"))
+            scope = f" (last {days} days)" if days else ""
+            return format_todo_list(
+                f"{len(todos)} item(s) in {list_name}{scope}:", todos,
+                f"No items in {list_name}{scope}.", show_status=list_name == "Logbook",
+            )
+
+        if name == "view-project":
+            project = (arguments or {}).get("project", "")
+            names = AppleScriptHandler.get_container_names()["projects"]
+            if project not in names:
+                return [types.TextContent(type="text", text=f"No open project named '{project}'. Open projects: {', '.join(names)}")]
+            todos = [{**t, "project": ""} for t in AppleScriptHandler.get_project_todos(project)]
+            return format_todo_list(f"{len(todos)} open to-do(s) in {project}:", todos, f"No open to-dos in {project}.")
+
+        if name == "create-things3-bulk":
+            project = (arguments or {}).get("project")
+            todos = (arguments or {}).get("todos", [])
+            if not project and not todos:
+                raise ValueError("Provide a project, todos, or both")
+
+            # Things silently files items with an unknown list or area into the Inbox, so check first.
+            names = AppleScriptHandler.get_container_names()
+            known_lists = set(names["projects"]) | set(names["areas"]) | ({project["title"]} if project else set())
+            problems = []
+            if project and project.get("area") and project["area"] not in names["areas"]:
+                problems.append(f"area '{project['area']}'")
+            problems += [f"list '{t['list']}' (for '{t['title']}')" for t in todos if t.get("list") and t["list"] not in known_lists]
+            if problems:
+                return [types.TextContent(type="text", text=(
+                    f"Nothing created. Unknown {'; '.join(problems)}.\n"
+                    f"Projects: {', '.join(names['projects'])}\nAreas: {', '.join(names['areas'])}"
+                ))]
+
+            items = build_bulk_items(project, todos)
+            if count_bulk_items(items) > MAX_BULK_ITEMS:
+                raise ValueError(f"Things accepts at most {MAX_BULK_ITEMS} items per call; split the request")
+
+            # The URL scheme gives no reply, so confirm by counting items with each title before and after.
+            todo_titles = [t["title"] for t in (project or {}).get("todos", []) + todos]
+            before_todos = AppleScriptHandler.count_named(todo_titles)
+            before_projects = AppleScriptHandler.count_named([project["title"]], "projects") if project else []
+
+            data = json.dumps(items, ensure_ascii=False)
+            XCallbackURLHandler.call_url(f"things:///json?data={quote(data, safe='')}")
+
+            missing = todo_titles
+            for _ in range(10):
+                await asyncio.sleep(0.5)
+                after_todos = AppleScriptHandler.count_named(todo_titles)
+                missing = [t for t, b, a in zip(todo_titles, before_todos, after_todos) if a <= b]
+                project_ok = not project or AppleScriptHandler.count_named([project["title"]], "projects")[0] > before_projects[0]
+                if not missing and project_ok:
+                    break
+
+            created = []
+            if project:
+                created.append(f"project '{project['title']}'" + ("" if project_ok else " (NOT FOUND)"))
+            created.append(f"{len(todo_titles) - len(missing)} of {len(todo_titles)} to-do(s)")
+            text = f"Created {' and '.join(created)} in Things3."
+            if missing:
+                text += f"\nNot found after creating: {', '.join(missing)}"
+            return [types.TextContent(type="text", text=text)]
 
         if name == "create-things3-project":
             if not arguments:
@@ -420,21 +640,15 @@ async def handle_call_tool(
                 ]
 
             try:
-                todos = AppleScriptHandler.search_todos(arguments["query"])
-                if not todos:
-                    return [
-                        types.TextContent(
-                            type="text",
-                            text=f"No todos found matching '{arguments['query']}'",
-                        )
-                    ]
-
-                response = [f"Found {len(todos)} todo(s) matching '{arguments['query']}':"]
-                for todo in todos:
-                    status_icon = "✅" if todo.get("status") == "completed" else "⏳"
-                    response.append("\n" + format_todo(todo, bullet=status_icon))
-
-                return [types.TextContent(type="text", text="\n".join(response))]
+                todos = AppleScriptHandler.search_todos(
+                    arguments["query"],
+                    include_completed=arguments.get("include_completed", True),
+                    completed_limit=arguments.get("completed_limit", 50),
+                )
+                return format_todo_list(
+                    f"Found {len(todos)} todo(s) matching '{arguments['query']}':", todos,
+                    f"No todos found matching '{arguments['query']}'", show_status=True,
+                )
             except Exception as e:
                 logger.error(f"Error searching todos: {e}")
                 return [

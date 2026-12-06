@@ -8,7 +8,8 @@ A robust MCP (Model Context Protocol) server providing comprehensive integration
 
 - ✅ **Create Projects**: Create new projects in Things3 with full metadata support
 - ✅ **Create Todos**: Create new to-dos with detailed properties including checklists, tags, and dates
-- ✅ **View Tasks**: List tasks from inbox, today's list, or all projects
+- ✅ **View Tasks**: List any built-in list (including the Logbook) or project, with project, area, dates and tags
+- ✅ **Bulk Create**: Create a project with headings and to-dos, or file many to-dos, in one call
 - ✅ **Complete Tasks**: Mark todos as completed by searching for their title
 - ✅ **Search Functionality**: Search through all todos by title or content
 - ✅ **Robust Error Handling**: Comprehensive validation and error recovery
@@ -47,9 +48,21 @@ View all todos in the Things3 inbox.
 - **Returns**: List of inbox todos with due dates and scheduling info
 
 #### `view-projects`
-View all projects in Things3.
-- **Parameters**: None  
-- **Returns**: List of all projects with their titles
+View all open projects in Things3, grouped by area.
+- **Parameters**: None
+- **Returns**: Project titles under their area headings
+
+#### `view-list`
+View the to-dos in a built-in list.
+- **Required**: `list` - one of `Inbox`, `Today`, `Upcoming`, `Anytime`, `Someday`, `Logbook`
+- **Optional**:
+  - `days` (integer) - Logbook only: items completed in the last N days (default 7)
+  - `limit` (integer) - at most this many items (newest first for the Logbook)
+- **Returns**: To-dos with project, area, due/scheduled/completion dates and tags
+
+#### `view-project`
+View the open to-dos in a project.
+- **Required**: `project` (string) - exact project name
 
 #### `view-todos`
 View all todos in today's list.
@@ -103,6 +116,29 @@ Creates a new to-do in Things3.
 }
 ```
 
+#### `create-things3-bulk`
+Create many items in one call using Things' JSON command (at most 250 items).
+- **Optional** (at least one):
+  - `project` (object) - a new project: `title`, `notes`, `area`, `when`, `deadline`, `tags`, and `todos`; each to-do may name a `heading`, and headings are created in order of first use
+  - `todos` (array) - to-dos for existing lists; each may set `list` (project or area name) and `heading`
+- Project and area names are checked before anything is created, and each new item is confirmed afterwards.
+
+**Example**:
+```json
+{
+  "project": {
+    "title": "Trip to Lisbon",
+    "area": "Home",
+    "todos": [
+      {"title": "Book flights", "heading": "Before"},
+      {"title": "Pack", "heading": "Before", "checklist": ["Passport", "Adapter"]},
+      {"title": "Visit Belém", "heading": "During"}
+    ]
+  },
+  "todos": [{"title": "Ask for time off", "list": "Work"}]
+}
+```
+
 ### Management Operations
 
 #### `complete-things3-todo`
@@ -118,8 +154,11 @@ Mark a todo as completed by searching for its title.
 ```
 
 #### `search-things3-todos`
-Search for todos by title or content.
+Search for todos by title or notes, including completed and canceled ones.
 - **Required**: `query` (string) - Search term
+- **Optional**:
+  - `include_completed` (boolean) - also search the Logbook (default true)
+  - `completed_limit` (integer) - at most this many completed matches, newest first (default 50)
 - **Returns**: List of matching todos with status and metadata
 
 **Example**:

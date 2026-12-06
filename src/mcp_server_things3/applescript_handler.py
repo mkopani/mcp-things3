@@ -1,5 +1,13 @@
+import json
 import subprocess
+from datetime import datetime
 from typing import List, Dict, Any, Optional
+
+def _local_iso(utc_iso: str) -> str:
+    """Convert Things' JSON UTC timestamp ('2026-12-05T07:00:00Z') to local time."""
+    moment = datetime.fromisoformat(utc_iso.replace("Z", "+00:00"))
+    return moment.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+
 
 class AppleScriptHandler:
     """Handles AppleScript execution for Things3 data retrieval."""
@@ -38,113 +46,332 @@ class AppleScriptHandler:
         
         return text
 
-    # ASCII unit/record separators: never present in normal task text, unlike commas or braces.
+    # ASCII separators: never present in normal task text, unlike commas or braces.
     FIELD_SEP = "\x1f"
     RECORD_SEP = "\x1e"
+    GROUP_SEP = "\x1d"
 
-    # AppleScript snippet that sets todoFields to the standard fields of todo `t`.
-    TODO_FIELDS_SCRIPT = """
-                set taskNotes to ""
-                if notes of t is not missing value then set taskNotes to notes of t
-                set dueDate to ""
-                if due date of t is not missing value then set dueDate to ((due date of t) as string)
-                set whenDate to ""
-                if activation date of t is not missing value then set whenDate to ((activation date of t) as string)
-                set taskStatus to "incomplete"
-                if status of t is completed then set taskStatus to "completed"
-                if status of t is canceled then set taskStatus to "canceled"
-                set tagText to ""
-                try
-                    set tagText to tag names of t
-                end try
-                set projectName to ""
-                set areaName to ""
-                try
-                    if project of t is not missing value then
-                        set projectName to name of project of t
-                        -- A to-do in a project inherits the project's area.
-                        if area of project of t is not missing value then set areaName to name of area of project of t
-                    end if
-                end try
-                try
-                    if area of t is not missing value then set areaName to name of area of t
-                end try
-                set todoFields to {name of t, taskNotes, dueDate, whenDate, tagText, taskStatus, projectName, areaName}
-    """
-    TODO_KEYS = ["title", "notes", "due_date", "when", "tags", "status", "project", "area"]
+    # Optional dates by output key. A batched read of an optional property skips
+    # missing values, so each date is read only from the to-dos that have one.
+    DATE_FIELDS = {"due_date": "due date", "when": "activation date", "completed": "completion date"}
 
-    @staticmethod
-    def _run_records(body: str, keys: List[str]) -> List[Dict[str, Any]]:
-        """
-        Run an AppleScript `body` (inside a Things3 tell block) that appends field lists
-        to `resultList`, and parse the delimited output into dicts keyed by `keys`.
-        """
-        script = f'''
+    SCRIPT_PRELUDE = """
+        on joinList(theList, delim)
+            set AppleScript's text item delimiters to delim
+            set joined to theList as string
+            set AppleScript's text item delimiters to ""
+            return joined
+        end joinList
+
+        on isoDates(theDates)
+            set out to {}
+            repeat with d in theDates
+                set end of out to ((contents of d) as «class isot» as string)
+            end repeat
+            return out
+        end isoDates
+
         set FS to (ASCII character 31)
         set RS to (ASCII character 30)
-        set resultList to {{}}
-        tell application "Things3"
-            {body}
-        end tell
-        set rows to {{}}
-        repeat with rec in resultList
-            set AppleScript's text item delimiters to FS
-            set end of rows to (rec as string)
-        end repeat
-        set AppleScript's text item delimiters to RS
-        set output to rows as string
-        set AppleScript's text item delimiters to ""
-        return output
-        '''
-        result = subprocess.run(
-            ['osascript', '-e', script], capture_output=True, text=True
-        )
+        set GS to (ASCII character 29)
+        -- Things rejects "is not missing value" in whose clauses; "> earliest" means "is set".
+        set earliest to current date
+        set year of earliest to 1900
+    """
+
+    # Inside a Things3 tell block: appends one section of project rows (id, name,
+    # comma-joined open to-do ids) and one of area rows (name, comma-joined item ids,
+    # which include the area's projects) to `sections`.
+    CONTAINER_MAPS_SCRIPT = """
+            set pRows to {}
+            repeat with p in projects
+                set end of pRows to my joinList({id of p, name of p, my joinList(id of to dos of p, ",")}, FS)
+            end repeat
+            set end of sections to my joinList(pRows, RS)
+            set aRows to {}
+            repeat with a in areas
+                set end of aRows to my joinList({name of a, my joinList(id of to dos of a, ",")}, FS)
+            end repeat
+            set end of sections to my joinList(aRows, RS)
+    """
+
+    @staticmethod
+    def _osascript(script: str) -> str:
+        result = subprocess.run(['osascript', '-e', script], capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"Failed to execute AppleScript: {result.stderr.strip()}")
         # Strip only osascript's trailing newline so empty trailing fields survive.
-        output = result.stdout.rstrip("\n")
-        if not output:
-            return []
-        return [
-            dict(zip(keys, row.split(AppleScriptHandler.FIELD_SEP)))
-            for row in output.split(AppleScriptHandler.RECORD_SEP)
-        ]
+        return result.stdout.rstrip("\n")
 
     @staticmethod
-    def _get_list_todos(list_name: str) -> List[Dict[str, Any]]:
-        body = f'''
-            repeat with t in to dos of list "{list_name}"
-                {AppleScriptHandler.TODO_FIELDS_SCRIPT}
-                set end of resultList to todoFields
+    def _rows(section: str) -> List[List[str]]:
+        return [row.split(AppleScriptHandler.FIELD_SEP) for row in section.split(AppleScriptHandler.RECORD_SEP) if row]
+
+    @staticmethod
+    def _parse_container_maps(project_section: str, area_section: str):
+        """Return ({project id: name}, {item id: project id}, {item id: area name})."""
+        project_names, project_of, area_of = {}, {}, {}
+        for pid, name, todo_ids in AppleScriptHandler._rows(project_section):
+            project_names[pid] = name
+            for tid in filter(None, todo_ids.split(",")):
+                project_of[tid] = pid
+        for name, item_ids in AppleScriptHandler._rows(area_section):
+            for iid in filter(None, item_ids.split(",")):
+                area_of[iid] = name
+        return project_names, project_of, area_of
+
+    @staticmethod
+    def _target(base: str, *conditions: str) -> str:
+        """AppleScript for collection `base` filtered by the non-empty `conditions`."""
+        joined = " and ".join(f"({c})" for c in conditions if c)
+        return f"({base} whose {joined})" if joined else f"({base})"
+
+    @staticmethod
+    def _read_todos(base: str, where: str = "", limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Read the to-dos in AppleScript collection `base` (e.g. 'to dos of list "Today"'),
+        optionally filtered by a `whose` clause, in Things' order.
+
+        Fetches every to-do's properties in one call and uses the JSON copy Things
+        includes in them, which has the project's name built in. Each call to Things
+        is slow on big lists like the Logbook, so this is much faster than reading
+        property by property. That JSON key is undocumented, so if a Things update
+        drops it this falls back to _read_todos_batched.
+        """
+        script = AppleScriptHandler.SCRIPT_PRELUDE + f"""
+        set sections to {{}}
+        tell application "Things3"
+            set P to properties of {AppleScriptHandler._target(base, where)}
+            set rows to {{}}
+            repeat with r in P
+                set rec to contents of r
+                try
+                    set todoJson to _private_experimental_ json of rec
+                on error
+                    return "NO_JSON"
+                end try
+                set itemKind to "to-do"
+                if class of rec is project then set itemKind to "project"
+                -- The JSON's status says "open" for canceled projects, so use the record's.
+                set statusText to "open"
+                if status of rec is completed then set statusText to "completed"
+                if status of rec is canceled then set statusText to "canceled"
+                set end of rows to my joinList({{itemKind, statusText, todoJson}}, FS)
             end repeat
-        '''
-        return AppleScriptHandler._run_records(body, AppleScriptHandler.TODO_KEYS)
+            set end of sections to my joinList(rows, RS)
+            {AppleScriptHandler.CONTAINER_MAPS_SCRIPT}
+        end tell
+        return my joinList(sections, GS)
+        """
+        output = AppleScriptHandler._osascript(script)
+        if output == "NO_JSON":
+            return AppleScriptHandler._read_todos_batched(base, where, limit)
+
+        todo_section, project_section, area_section = output.split(AppleScriptHandler.GROUP_SEP)
+        project_names, project_of, area_of = AppleScriptHandler._parse_container_maps(project_section, area_section)
+        rows = AppleScriptHandler._rows(todo_section)
+        if limit is not None:
+            rows = rows[:limit]
+
+        todos = []
+        for kind, status, raw in rows:
+            data = json.loads(raw)
+            # The JSON omits the project of a to-do under a heading; the project map has open ones.
+            project = data.get("project") or {}
+            pid = project.get("id") or project_of.get(data.get("id", ""), "")
+            todo = {
+                "id": data.get("id", ""),
+                "title": data.get("name", ""),
+                "notes": data.get("notes", ""),
+                "tags": data.get("tagNames", ""),
+                "status": status,
+                "kind": kind,
+                "project": project.get("name") or project_names.get(pid, ""),
+                # A to-do in a project inherits the project's area.
+                "area": (data.get("area") or {}).get("name") or area_of.get(pid, ""),
+            }
+            for key, json_key in [("due_date", "deadline"), ("when", "when"), ("completed", "completionDate")]:
+                if data.get(json_key):
+                    todo[key] = _local_iso(data[json_key])
+            todos.append(todo)
+        AppleScriptHandler._place_unplaced_finished(todos, area_of)
+        return todos
+
+    @staticmethod
+    def _read_todos_batched(base: str, where: str = "", limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Fallback for _read_todos: one batched call per property. Slower, especially
+        on the Logbook, but uses only Things' documented scripting properties.
+        """
+        date_sections = "".join(f"""
+            set D to a reference to {AppleScriptHandler._target(base, where, f"{prop} > earliest")}
+            set end of sections to my joinList({{my joinList(id of D, FS), my joinList(my isoDates({prop} of D), FS)}}, RS)
+        """ for prop in AppleScriptHandler.DATE_FIELDS.values())
+
+        script = AppleScriptHandler.SCRIPT_PRELUDE + f"""
+        set sections to {{}}
+        tell application "Things3"
+            set R to a reference to {AppleScriptHandler._target(base, where)}
+            set ids to id of R
+            set nms to name of R
+            set nts to notes of R
+            set tgs to tag names of R
+            set statusValues to status of R
+            set sts to {{}}
+            repeat with taskStatus in statusValues
+                if contents of taskStatus is completed then
+                    set end of sts to "completed"
+                else if contents of taskStatus is canceled then
+                    set end of sts to "canceled"
+                else
+                    set end of sts to "open"
+                end if
+            end repeat
+            set rows to {{}}
+            repeat with i from 1 to count of ids
+                set end of rows to my joinList({{item i of ids, item i of nms, item i of nts, item i of tgs, item i of sts}}, FS)
+            end repeat
+            set end of sections to my joinList(rows, RS)
+            {date_sections}
+            {AppleScriptHandler.CONTAINER_MAPS_SCRIPT}
+        end tell
+        return my joinList(sections, GS)
+        """
+        sections = AppleScriptHandler._osascript(script).split(AppleScriptHandler.GROUP_SEP)
+
+        todos = [
+            dict(zip(["id", "title", "notes", "tags", "status"], row))
+            for row in AppleScriptHandler._rows(sections[0])
+        ]
+        by_id = {t["id"]: t for t in todos}
+        for key, section in zip(AppleScriptHandler.DATE_FIELDS, sections[1:4]):
+            ids_part, _, dates_part = section.partition(AppleScriptHandler.RECORD_SEP)
+            for tid, iso in zip(ids_part.split(AppleScriptHandler.FIELD_SEP), dates_part.split(AppleScriptHandler.FIELD_SEP)):
+                if tid in by_id:
+                    by_id[tid][key] = iso
+
+        if limit is not None:
+            todos = todos[:limit]
+
+        project_names, project_of, area_of = AppleScriptHandler._parse_container_maps(sections[4], sections[5])
+        for t in todos:
+            pid = project_of.get(t["id"], "")
+            t["project"] = project_names.get(pid, "")
+            # A to-do in a project inherits the project's area.
+            t["area"] = area_of.get(t["id"]) or area_of.get(pid, "")
+
+        AppleScriptHandler._place_unplaced_finished(todos, area_of)
+        return todos
+
+    @staticmethod
+    def _place_unplaced_finished(todos: List[Dict[str, Any]], area_of: Dict[str, str]) -> None:
+        """Projects list only their open to-dos, so finished ones with no home found need a direct lookup."""
+        unplaced = [t for t in todos if t["status"] != "open" and not t["project"] and not t["area"]]
+        if unplaced:
+            AppleScriptHandler._place_finished_todos(unplaced, area_of)
+
+    @staticmethod
+    def _place_finished_todos(todos: List[Dict[str, Any]], area_of: Dict[str, str]) -> None:
+        """Fill in project and area for completed or canceled to-dos, one lookup each."""
+        id_list = ", ".join(f'"{t["id"]}"' for t in todos)
+        script = AppleScriptHandler.SCRIPT_PRELUDE + f"""
+        set rows to {{}}
+        tell application "Things3"
+            repeat with tid in {{{id_list}}}
+                set t to to do id tid
+                set pid to ""
+                set pName to ""
+                set aName to ""
+                try
+                    set p to project of t
+                    if p is not missing value then
+                        set pid to id of p
+                        set pName to name of p
+                    end if
+                end try
+                try
+                    set a to area of t
+                    if a is not missing value then set aName to name of a
+                end try
+                set end of rows to my joinList({{pid, pName, aName}}, FS)
+            end repeat
+        end tell
+        return my joinList(rows, RS)
+        """
+        rows = AppleScriptHandler._rows(AppleScriptHandler._osascript(script))
+        for t, (pid, project_name, area_name) in zip(todos, rows):
+            t["project"] = project_name
+            t["area"] = area_name or area_of.get(pid, "")
+
+    @staticmethod
+    def get_list_todos(list_name: str, days: Optional[int] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Read a built-in list (Inbox, Today, Upcoming, Anytime, Someday, Logbook).
+        `days` keeps only to-dos completed in the last N days (Logbook).
+        """
+        where = f"completion date ≥ ((current date) - {int(days)} * days)" if days else ""
+        return AppleScriptHandler._read_todos(f'to dos of list "{list_name}"', where, limit)
+
+    @staticmethod
+    def get_project_todos(project_name: str) -> List[Dict[str, Any]]:
+        """Read the open to-dos in a project."""
+        name = AppleScriptHandler.safe_string_for_applescript(project_name)
+        return AppleScriptHandler._read_todos(f'to dos of project "{name}"')
 
     @staticmethod
     def get_inbox_tasks() -> List[Dict[str, Any]]:
         """Retrieves tasks from the Inbox."""
-        return AppleScriptHandler._get_list_todos("Inbox")
+        return AppleScriptHandler.get_list_todos("Inbox")
 
     @staticmethod
     def get_todays_tasks() -> List[Dict[str, Any]]:
         """Retrieves tasks from the Today list."""
-        return AppleScriptHandler._get_list_todos("Today")
+        return AppleScriptHandler.get_list_todos("Today")
 
     @staticmethod
     def get_projects() -> List[Dict[str, str]]:
-        """Retrieves all projects from Things3."""
-        body = '''
-            repeat with p in projects
-                set projectNotes to ""
-                if notes of p is not missing value then set projectNotes to notes of p
-                set areaName to ""
-                try
-                    if area of p is not missing value then set areaName to name of area of p
-                end try
-                set end of resultList to {name of p, projectNotes, areaName}
+        """Retrieves all open projects with their areas, in Things' order."""
+        script = AppleScriptHandler.SCRIPT_PRELUDE + f"""
+        set sections to {{}}
+        tell application "Things3"
+            {AppleScriptHandler.CONTAINER_MAPS_SCRIPT}
+        end tell
+        return my joinList(sections, GS)
+        """
+        project_section, area_section = AppleScriptHandler._osascript(script).split(AppleScriptHandler.GROUP_SEP)
+        project_names, _, area_of = AppleScriptHandler._parse_container_maps(project_section, area_section)
+        return [{"title": name, "area": area_of.get(pid, "")} for pid, name in project_names.items()]
+
+    @staticmethod
+    def get_container_names() -> Dict[str, List[str]]:
+        """Names of open projects and of areas, for checking where new items will go."""
+        script = AppleScriptHandler.SCRIPT_PRELUDE + """
+        tell application "Things3"
+            return my joinList({my joinList(name of projects, FS), my joinList(name of areas, FS)}, GS)
+        end tell
+        """
+        projects, _, areas = AppleScriptHandler._osascript(script).partition(AppleScriptHandler.GROUP_SEP)
+        return {
+            "projects": [n for n in projects.split(AppleScriptHandler.FIELD_SEP) if n],
+            "areas": [n for n in areas.split(AppleScriptHandler.FIELD_SEP) if n],
+        }
+
+    @staticmethod
+    def count_named(titles: List[str], collection: str = "to dos") -> List[int]:
+        """How many items of `collection` ("to dos" or "projects") have each exact title."""
+        if not titles:
+            return []
+        quoted = ", ".join(f'"{AppleScriptHandler.safe_string_for_applescript(t)}"' for t in titles)
+        script = AppleScriptHandler.SCRIPT_PRELUDE + f"""
+        set counts to {{}}
+        tell application "Things3"
+            repeat with t in {{{quoted}}}
+                set end of counts to (count of ({collection} whose name is (contents of t)))
             end repeat
-        '''
-        return AppleScriptHandler._run_records(body, ["title", "notes", "area"])
+        end tell
+        return my joinList(counts, FS)
+        """
+        return [int(n) for n in AppleScriptHandler._osascript(script).split(AppleScriptHandler.FIELD_SEP)]
 
     @staticmethod
     def validate_things3_access() -> bool:
@@ -219,13 +446,14 @@ class AppleScriptHandler:
             return False
 
     @staticmethod
-    def search_todos(query: str) -> List[Dict[str, Any]]:
-        """Search for todos by title or notes."""
-        body = f'''
-            set searchQuery to "{AppleScriptHandler.safe_string_for_applescript(query)}"
-            repeat with t in (to dos whose name contains searchQuery or notes contains searchQuery)
-                {AppleScriptHandler.TODO_FIELDS_SCRIPT}
-                set end of resultList to todoFields
-            end repeat
-        '''
-        return AppleScriptHandler._run_records(body, AppleScriptHandler.TODO_KEYS)
+    def search_todos(query: str, include_completed: bool = True, completed_limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Search to-do titles and notes. Things' top-level to-do collection holds only open
+        items, so completed and canceled ones come from the Logbook, newest first.
+        """
+        q = AppleScriptHandler.safe_string_for_applescript(query)
+        where = f'name contains "{q}" or notes contains "{q}"'
+        todos = AppleScriptHandler._read_todos("to dos", where)
+        if include_completed:
+            todos += AppleScriptHandler._read_todos('to dos of list "Logbook"', where, completed_limit)
+        return todos
