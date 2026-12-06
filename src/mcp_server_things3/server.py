@@ -80,6 +80,23 @@ class XCallbackURLHandler:
         except subprocess.CalledProcessError:
             return False
 
+def format_todo(todo: dict, bullet: str = "•") -> str:
+    """Format a todo as one line, listing only the fields that are set."""
+    title = todo.get("title", "").strip() or "Untitled Todo"
+    details = [
+        f"{label}: {todo[key].strip()}"
+        for key, label in [
+            ("project", "Project"),
+            ("area", "Area"),
+            ("due_date", "Due"),
+            ("when", "When"),
+            ("tags", "Tags"),
+        ]
+        if todo.get(key, "").strip()
+    ]
+    return f"{bullet} {title}" + (f" ({', '.join(details)})" if details else "")
+
+
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
     """
@@ -191,10 +208,7 @@ async def handle_call_tool(
 
                 response = ["Todos in Things3 inbox:"]
                 for todo in todos:
-                    title = (todo.get("title", "Untitled Todo")).strip()
-                    due_date = todo.get("due_date", "No Due Date")
-                    when_date = todo.get("when", "No Scheduled Date")
-                    response.append(f"\n• {title} (Due: {due_date}, When: {when_date})")
+                    response.append("\n" + format_todo(todo))
 
                 return [types.TextContent(type="text", text="\n".join(response))]
             except Exception as e:
@@ -233,10 +247,7 @@ async def handle_call_tool(
 
                 response = ["Todos in Things3:"]
                 for todo in todos:
-                    title = (todo.get("title", "Untitled Todo")).strip()
-                    due_date = todo.get("due_date", "No Due Date")
-                    when_date = todo.get("when", "No Scheduled Date")
-                    response.append(f"\n• {title} (Due: {due_date}, When: {when_date})")
+                    response.append("\n" + format_todo(todo))
 
                 return [types.TextContent(type="text", text="\n".join(response))]
             except Exception as e:
@@ -412,11 +423,8 @@ async def handle_call_tool(
 
                 response = [f"Found {len(todos)} todo(s) matching '{arguments['query']}':"]
                 for todo in todos:
-                    title = todo.get("title", "Untitled Todo")
-                    status = todo.get("status", "unknown")
-                    status_icon = "✅" if status == "completed" else "⏳"
-                    due_date = todo.get("due_date", "No Due Date")
-                    response.append(f"\n{status_icon} {title} (Due: {due_date})")
+                    status_icon = "✅" if todo.get("status") == "completed" else "⏳"
+                    response.append("\n" + format_todo(todo, bullet=status_icon))
 
                 return [types.TextContent(type="text", text="\n".join(response))]
             except Exception as e:

@@ -57,9 +57,21 @@ class AppleScriptHandler:
                 try
                     set tagText to tag names of t
                 end try
-                set todoFields to {name of t, taskNotes, dueDate, whenDate, tagText, taskStatus}
+                set projectName to ""
+                set areaName to ""
+                try
+                    if project of t is not missing value then
+                        set projectName to name of project of t
+                        -- A to-do in a project inherits the project's area.
+                        if area of project of t is not missing value then set areaName to name of area of project of t
+                    end if
+                end try
+                try
+                    if area of t is not missing value then set areaName to name of area of t
+                end try
+                set todoFields to {name of t, taskNotes, dueDate, whenDate, tagText, taskStatus, projectName, areaName}
     """
-    TODO_KEYS = ["title", "notes", "due_date", "when", "tags", "status"]
+    TODO_KEYS = ["title", "notes", "due_date", "when", "tags", "status", "project", "area"]
 
     @staticmethod
     def _run_records(body: str, keys: List[str]) -> List[Dict[str, Any]]:
